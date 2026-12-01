@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Added
 - Async benchmarking with Tokio may be done via a `tokio::runtime::Handle`, not only a `tokio::runtime::Runtime`
+- `--resummarize` runs criterion in a dedicated mode that runs no benchmark and only regenerates the group and final summaries from the results of a previous run. `Criterion::is_resummarize()` and `BenchmarkGroup::only_resummarize()` let benchmarks skip preparation that is only needed to run the routine. See `benches/benchmarks/resummarize.rs` for an example.
+- `BenchmarkGroup::bench_with_input_prepared` lazily prepares the input of a benchmark (and may set the throughput from it) only when the benchmark is not filtered out.
+- `BenchmarkGroup::finish_with_alt_summary_save` also saves the group summary under `report_{alt_name}`.
+- `--throughput <KIND>` argument, `Criterion::throughput_kind()` and `Criterion::get_throughput_kind()` to let benchmarks choose which throughput to report. Criterion only carries the name, benchmarks interpret it.
 
 ## [0.5.1] - 2023-05-26
 

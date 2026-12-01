@@ -322,25 +322,21 @@ impl<'a, M: Measurement> BenchmarkGroup<'a, M> {
         self
     }
 
-    /// Only summarize the benchmark results, without running the benchmark.
-    pub fn only_resumarize<ID: IntoBenchmarkId>(&mut self, id: ID) -> &mut Self {
-        let id = id.into_benchmark_id();
-        let id = InternalBenchmarkId::new(
-            self.group_name.clone(),
-            id.function_name,
-            id.parameter,
-            self.throughput.clone(),
-        );
-        self.any_matched = true;
-        if !self.criterion.filter_matches(id.id()) {
-            if let Mode::Benchmark = &self.criterion.mode {
-                if let Some(conn) = &self.criterion.connection {
-                    conn.send(&OutgoingMessage::SkippingBenchmark { id: (&id).into() })
-                        .unwrap();
-                }
-            }
-            self.all_ids.push(id);
-            return self;
+    /// Register a benchmark that is only meant to be summarized, without preparing or running it.
+    ///
+    /// This is the cheap counterpart of [`bench_function`](Self::bench_function) and
+    /// [`bench_with_input_prepared`](Self::bench_with_input_prepared) for use when
+    /// [`Criterion::is_resummarize`] is `true`: the benchmark is added to the group summary using
+    /// the current [`throughput`](Self::throughput) and the results saved by a previous run.
+    ///
+    /// The saved results are looked up by `id`, which must be the same as in the run that
+    /// produced them. The throughput is not saved with the results, it only affects how the summary
+    /// is presented, so it may differ from the original run.
+    ///
+    /// Does nothing when not running with `--resummarize`.
+    pub fn only_resummarize<ID: IntoBenchmarkId>(&mut self, id: ID) -> &mut Self {
+        if self.criterion.mode.is_resummarize() {
+            self.bench_function(id, |_| {});
         }
         self
     }
@@ -421,6 +417,8 @@ impl<'a, M: Measurement> BenchmarkGroup<'a, M> {
                     );
                 }
             }
+            // Nothing to run, the benchmark is only recorded in `all_ids` for the summary.
+            Mode::Resummarize => {}
         }
 
         self.all_ids.push(id);
@@ -436,10 +434,24 @@ impl<'a, M: Measurement> BenchmarkGroup<'a, M> {
     /// Consume the benchmark group and generate the summary reports for the group, saving a duplicate summary to a different location.
     ///
     /// appends `alt_name` to the group name to create the output path such that we obtain `output_dir/report_{alt_name}`.
+    ///
+    /// Does nothing more than [`finish`](Self::finish) if no summary report was generated, e.g.
+    /// when listing, testing, with `--noplot`, or when no benchmark of the group matches the filter.
     pub fn finish_with_alt_summary_save(self, alt_name: &str) {
         let dir = self.criterion.output_directory.join(&self.group_name);
+        let summarized = self.should_summarize();
         ::std::mem::drop(self);
+        if !summarized {
+            return;
+        }
         let default_path = dir.join("report");
+        if !default_path.is_dir() {
+            info!(
+                "No summary report at {}, not saving an alt summary",
+                default_path.display()
+            );
+            return;
+        }
         let alt_path = dir.join(format!("report_{alt_name}"));
         try_else_return!(crate::fs::mkdirp(&alt_path), || { panic!() });
         for entry in default_path.read_dir().unwrap() {
@@ -449,6 +461,10 @@ impl<'a, M: Measurement> BenchmarkGroup<'a, M> {
             try_else_return!(crate::fs::cp(&default_path, &path), || { panic!() });
         }
         info!("Saved alt summary to {}", alt_path.display())
+    }
+
+    fn should_summarize(&self) -> bool {
+        self.all_ids.len() > 1 && self.any_matched && self.criterion.mode.generates_summaries()
     }
 }
 impl<'a, M: Measurement> Drop for BenchmarkGroup<'a, M> {
@@ -465,7 +481,7 @@ impl<'a, M: Measurement> Drop for BenchmarkGroup<'a, M> {
                 .unwrap();
         }
 
-        if self.all_ids.len() > 1 && self.any_matched && self.criterion.mode.is_benchmark() {
+        if self.should_summarize() {
             let report_context = ReportContext {
                 output_directory: self.criterion.output_directory.clone(),
                 plot_config: self.partial_config.plot_config.clone(),

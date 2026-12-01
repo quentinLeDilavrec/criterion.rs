@@ -296,10 +296,22 @@ pub(crate) enum Mode {
     Test,
     /// Iterate benchmarks for a given length of time but do not analyze or report on them.
     Profile(Duration),
+    /// Do not run any benchmark, only regenerate the summaries from the results saved by a
+    /// previous run.
+    Resummarize,
 }
 impl Mode {
     pub fn is_benchmark(&self) -> bool {
         matches!(self, Mode::Benchmark)
+    }
+
+    pub fn is_resummarize(&self) -> bool {
+        matches!(self, Mode::Resummarize)
+    }
+
+    /// Whether group and final summaries should be generated in this mode.
+    pub fn generates_summaries(&self) -> bool {
+        matches!(self, Mode::Benchmark | Mode::Resummarize)
     }
 
     pub fn is_terse(&self) -> bool {
@@ -359,10 +371,7 @@ pub struct Criterion<M: Measurement = WallTime> {
     profiler: Box<RefCell<dyn Profiler>>,
     connection: Option<MutexGuard<'static, Connection>>,
     mode: Mode,
-    #[doc(hidden)]
-    pub resummarize: bool, // TODO consider making it a Mode
-    #[doc(hidden)]
-    pub throughput: String,
+    throughput_kind: Option<String>,
 }
 
 /// Returns the Cargo target directory, possibly calling `cargo metadata` to
@@ -433,8 +442,7 @@ impl Default for Criterion {
                 .as_ref()
                 .map(|mtx| mtx.lock().unwrap()),
             mode: Mode::Benchmark,
-            resummarize: false,
-            throughput: "".to_owned(),
+            throughput_kind: None,
         };
 
         if criterion.connection.is_some() {
@@ -467,8 +475,7 @@ impl<M: Measurement> Criterion<M> {
             profiler: self.profiler,
             connection: self.connection,
             mode: self.mode,
-            resummarize: self.resummarize,
-            throughput: self.throughput.clone(),
+            throughput_kind: self.throughput_kind,
         }
     }
 
@@ -739,10 +746,61 @@ impl<M: Measurement> Criterion<M> {
         self
     }
 
+    /// Set the name of the throughput that benchmarks should report.
+    ///
+    /// Criterion does not interpret this value; it only carries it from the configuration or the
+    /// command line (`--throughput <KIND>`) to the benchmark functions, which read it back with
+    /// [`get_throughput_kind`](Self::get_throughput_kind) and pass the matching
+    /// [`Throughput`] to [`BenchmarkGroup::throughput`]. This is useful when several throughputs
+    /// make sense for the same benchmarks, e.g. to compare them when resummarizing.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use criterion::{Criterion, Throughput};
+    ///
+    /// fn bench(c: &mut Criterion) {
+    ///     let data = vec![1u8; 1024];
+    ///     // Read the choice before creating the group, which borrows `c` mutably.
+    ///     let per_element = c.get_throughput_kind() == Some("elements");
+    ///     let mut group = c.benchmark_group("My Group");
+    ///     group.throughput(if per_element {
+    ///         Throughput::Elements(data.len() as u64)
+    ///     } else {
+    ///         Throughput::Bytes(data.len() as u64)
+    ///     });
+    ///     group.bench_function("len", |b| b.iter(|| data.len()));
+    ///     group.finish();
+    /// }
+    ///
+    /// let mut c = Criterion::default().throughput_kind("elements");
+    /// bench(&mut c);
+    /// ```
+    #[must_use]
+    pub fn throughput_kind(mut self, kind: impl Into<String>) -> Criterion<M> {
+        self.throughput_kind = Some(kind.into());
+        self
+    }
+
+    /// Returns the name of the throughput set with [`throughput_kind`](Self::throughput_kind) or
+    /// `--throughput`, if any.
+    pub fn get_throughput_kind(&self) -> Option<&str> {
+        self.throughput_kind.as_deref()
+    }
+
+    /// Returns `true` when running with `--resummarize`.
+    ///
+    /// In this mode no benchmark is executed: [`BenchmarkGroup`]s only regenerate their summaries
+    /// from the results saved by a previous run. Benchmark code can use this to skip expensive
+    /// preparation that is only needed to run the routine, see [`BenchmarkGroup::only_resummarize`].
+    pub fn is_resummarize(&self) -> bool {
+        self.mode.is_resummarize()
+    }
+
     /// Generate the final summary at the end of a run.
     #[doc(hidden)]
     pub fn final_summary(&self) {
-        if !self.mode.is_benchmark() {
+        if !self.mode.generates_summaries() {
             return;
         }
 
@@ -828,10 +886,12 @@ impl<M: Measurement> Criterion<M> {
             .arg(Arg::new("resummarize")
                 .long("resummarize")
                 .num_args(0)
-                .help("Resummarize the results of a previous run"))
+                .conflicts_with_all(["test", "list", "profile-time", "load-baseline"])
+                .help("Do not run any benchmark, only regenerate the summaries from the results of a previous run"))
             .arg(Arg::new("throughput")
                 .long("throughput")
-                .help("Choose the throughput that must be used for summaries"))
+                .value_name("KIND")
+                .help("Name of the throughput the benchmarks should report. Criterion does not interpret it, benchmarks read it with `Criterion::get_throughput_kind`"))
             .arg(Arg::new("profile-time")
                 .long("profile-time")
                 .value_parser(value_parser!(f64))
@@ -985,6 +1045,8 @@ https://bheisler.github.io/criterion.rs/book/faq.html
             Mode::List(list_format)
         } else if test_mode {
             Mode::Test
+        } else if matches.get_flag("resummarize") {
+            Mode::Resummarize
         } else if let Some(&num_seconds) = matches.get_one("profile-time") {
             if num_seconds < 1.0 {
                 eprintln!("Profile time must be at least one second.");
@@ -1136,13 +1198,8 @@ https://bheisler.github.io/criterion.rs/book/faq.html
             self.config.quick_mode = true;
         }
 
-        if matches.get_flag("resummarize") {
-            self.resummarize = true;
-            self.filter = BenchmarkFilter::RejectAll;
-        }
-
-        if let Some(throughput) = matches.get_one::<String>("throughput") {
-            self.throughput = throughput.clone();
+        if let Some(kind) = matches.get_one::<String>("throughput") {
+            self.throughput_kind = Some(kind.clone());
         }
 
         self
